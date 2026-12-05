@@ -41,7 +41,7 @@ def _domain(value):
     for label in text.split("."):
         if not label or len(label) > 63:
             raise ValueError(ERROR)
-        if any(char not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for char in label):
+        if any(char not in "abcdefghijklmnopqrstuvwxyz0123456789-" for char in label):
             raise ValueError(ERROR)
     return text
 
@@ -68,7 +68,7 @@ def _cidr(value):
     if not length.isdigit():
         raise ValueError(ERROR)
     prefix = int(length)
-    if not 0 <= prefix:
+    if not 0 <= prefix <= 32:
         raise ValueError(ERROR)
     return _ip4(body), prefix
 
@@ -80,7 +80,9 @@ def _within(address, network, prefix):
 
 def canonical_zone(raw):
     """Serialize a zone input into the bytes the secondary compares."""
-    return json.dumps(raw, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        raw, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def digest_of(raw):
@@ -112,7 +114,7 @@ def parse_query(raw):
         raise ValueError(ERROR)
     qname = _domain(qname)
     qtype = _text(raw["qtype"], 8)
-    if qtype not in QTYPES + ("ANY",):
+    if qtype not in QTYPES:
         raise ValueError(ERROR)
     client_text = _text(raw["client_ip"], 15)
     client = _ip4(client_text)
@@ -158,6 +160,8 @@ def check_zone(state):
         if action == "local-data":
             if not data:
                 raise ValueError(ERROR)
+        elif data:
+            raise ValueError(ERROR)
         entries.append({"trigger": trigger, "key": key, "action": action, "data": data})
     out = dict(state)
     out["entries"] = entries
@@ -209,11 +213,11 @@ def _candidate(state, entry):
             if state["qname"] == entry["name"]:
                 return (0, len(entry["name"]))
             return None
-        if state["qname"].endswith(entry["suffix"][1:]):
+        if state["qname"].endswith(entry["suffix"]) and state["qname"] != entry["suffix"][1:]:
             return (1, -len(entry["suffix"]))
         return None
     if trigger == "client-ip":
-        if state["client_text"] == entry["key"]:
+        if _within(state["client"], entry["network"], entry["prefix"]):
             return (2, -entry["prefix"])
         return None
     return None
@@ -237,14 +241,20 @@ def resolve_action(state, policy=DEFAULT_POLICY):
         out["matched"] = "none"
         out["action"] = "none"
         out["result"] = "allow"
-        out["weak"] = False
+        out["weak"] = True
         out["policy"] = policy
         out["state"] = "resolved"
         out["stage"] = "action"
         out["stages"] = list(STAGES[:4])
         return out
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     chosen = candidates[0][3]
-    result = "allow" if chosen["action"] == "passthru" else chosen["action"]
+    if chosen["action"] == "passthru":
+        if policy == "strict":
+            raise ValueError(ERROR)
+        result = "allow"
+    else:
+        result = chosen["action"]
     weak = chosen["action"] in ("passthru", "tcp-only")
     out = dict(state)
     out["matched"] = "%s:%s" % (chosen["trigger"], chosen["key"])
@@ -263,7 +273,7 @@ def _refuse(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: STAGES.index(stage)]),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "qname": "",
         "matched": "",
         "result": "",
